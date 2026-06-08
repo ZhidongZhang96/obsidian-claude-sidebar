@@ -6705,6 +6705,9 @@ var import_child_process = require("child_process");
 var path = __toESM(require("path"));
 var fs = __toESM(require("fs"));
 var { StringDecoder } = require("string_decoder");
+var crypto = require("crypto");
+var http = require("http");
+var os = require("os");
 var VIEW_TYPE = "vault-terminal";
 var CLI_BACKENDS = {
   claude: {
@@ -7857,11 +7860,380 @@ var ClaudeSidebarSettingsTab = class extends import_obsidian.PluginSettingTab {
         }));
   }
 };
+
+/**
+ * MCP Context Server — provides Claude Code real-time editor context
+ * (active note, selection) via WebSocket, matching VS Code's lock file protocol.
+ * Zero external dependencies; uses only Node.js built-in modules.
+ */
+var McpServer = class {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.httpServer = null;
+    this.port = null;
+    this.lockPath = null;
+    this.authToken = null;
+    this.clients = new Set();
+    this._pollTimer = null;
+    this._lastKey = null;
+    this._evtRef = null;
+  }
+  async start() {
+    try {
+      this.authToken = crypto.randomUUID();
+      const vaultPath = this.plugin.getVaultPath() || "";
+
+      // Ensure ~/.claude/ide/ exists and clean stale Obsidian locks
+      const ideDir = path.join(os.homedir(), ".claude", "ide");
+      try { fs.mkdirSync(ideDir, { recursive: true }); } catch {}
+      try {
+        for (const f of fs.readdirSync(ideDir)) {
+          if (f.endsWith(".lock")) {
+            try {
+              const data = JSON.parse(fs.readFileSync(path.join(ideDir, f), "utf8"));
+              if (data.ideName === "Obsidian") fs.unlinkSync(path.join(ideDir, f));
+            } catch {}
+          }
+        }
+      } catch {}
+
+      // Create HTTP server — only WebSocket upgrade matters
+      this.httpServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+      this.httpServer.on("upgrade", (req, socket, head) => this._onUpgrade(req, socket, head));
+
+      // Bind to random port on loopback only
+      await new Promise((resolve, reject) => {
+        this.httpServer.listen(0, "127.0.0.1", () => {
+          this.port = this.httpServer.address().port;
+          resolve();
+        });
+        this.httpServer.on("error", reject);
+      });
+
+      // Set env var so spawned Claude processes auto-detect the IDE
+      process.env.CLAUDE_CODE_SSE_PORT = String(this.port);
+
+      // Write lock file (VS Code compatible format)
+      const isWindows = process.platform === "win32";
+      const lockData = JSON.stringify({
+        pid: process.pid,
+        workspaceFolders: vaultPath ? [vaultPath] : [],
+        ideName: "Obsidian",
+        transport: "ws",
+        runningInWindows: isWindows,
+        authToken: this.authToken
+      });
+      this.lockPath = path.join(ideDir, `${this.port}.lock`);
+      fs.writeFileSync(this.lockPath, lockData);
+
+      // Start selection polling
+      this._startPolling();
+
+      // Listen for file switches
+      this._evtRef = this.plugin.app.workspace.on("active-leaf-change", () => {
+        this._checkSelection();
+      });
+
+      console.log(`[Obsidian MCP] Server started on ws://127.0.0.1:${this.port}`);
+    } catch (err) {
+      console.warn("[Obsidian MCP] Failed to start:", err.message);
+    }
+  }
+  stop() {
+    if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = null; }
+    if (this._evtRef) {
+      try { this.plugin.app.workspace.offref(this._evtRef); } catch {}
+      this._evtRef = null;
+    }
+    for (const client of this.clients) {
+      try { this._sendClose(client); } catch {}
+      try { client.socket.destroy(); } catch {}
+    }
+    this.clients.clear();
+    if (this.httpServer) {
+      try { this.httpServer.close(); } catch {}
+      this.httpServer = null;
+    }
+    if (this.lockPath) {
+      try { fs.unlinkSync(this.lockPath); } catch {}
+      this.lockPath = null;
+    }
+    delete process.env.CLAUDE_CODE_SSE_PORT;
+    this.port = null;
+    this._lastKey = null;
+    console.log("[Obsidian MCP] Server stopped");
+  }
+
+  // ── WebSocket ──
+  _onUpgrade(req, socket, head) {
+    // Auth check: token query param, Authorization header, or x-claude-code-ide-authorization header
+    const url = new URL(req.url || "/", "http://localhost");
+    const queryToken = url.searchParams.get("token");
+    const authHeader = req.headers["authorization"] || "";
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+    const claudeToken = req.headers["x-claude-code-ide-authorization"] || "";
+    const token = queryToken || bearerToken || claudeToken;
+    if (token !== this.authToken) {
+      socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      return;
+    }
+
+    const key = req.headers["sec-websocket-key"];
+    if (!key) { socket.destroy(); return; }
+
+    // Compute accept key per RFC 6455
+    const accept = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+
+    const client = { socket, buffer: Buffer.alloc(0) };
+    this.clients.add(client);
+
+    socket.on("data", (chunk) => this._onData(client, chunk));
+    socket.on("close", () => { this.clients.delete(client); });
+    socket.on("error", () => { this.clients.delete(client); });
+  }
+  _onData(client, chunk) {
+    client.buffer = Buffer.concat([client.buffer, chunk]);
+    while (client.buffer.length >= 2) {
+      const offset = this._parseFrame(client);
+      if (offset === 0) break;
+      client.buffer = client.buffer.slice(offset);
+    }
+  }
+  _parseFrame(client) {
+    const buf = client.buffer;
+    if (buf.length < 2) return 0;
+    const first = buf[0], second = buf[1];
+    const opcode = first & 0x0f;
+    const masked = (second & 0x80) !== 0;
+    let payloadLen = second & 0x7f;
+    let offset = 2;
+
+    if (payloadLen === 126) {
+      if (buf.length < 4) return 0;
+      payloadLen = buf.readUInt16BE(2);
+      offset = 4;
+    } else if (payloadLen === 127) {
+      if (buf.length < 10) return 0;
+      payloadLen = Number(buf.readBigUInt64BE(2));
+      offset = 10;
+    }
+
+    if (masked) offset += 4;
+    if (buf.length < offset + payloadLen) return 0;
+
+    let payload = buf.slice(offset, offset + payloadLen);
+    if (masked) {
+      const mask = buf.slice(offset - 4, offset);
+      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
+    }
+
+    const consumed = offset + payloadLen;
+
+    if (opcode === 0x8) { // close
+      this._sendClose(client);
+      try { client.socket.destroy(); } catch {}
+      this.clients.delete(client);
+      return consumed;
+    }
+    if (opcode === 0x9) { // ping
+      this._sendRaw(client, Buffer.from([0x8a, 0x00])); // pong
+      return consumed;
+    }
+    if (opcode === 0x1) { // text
+      const msg = payload.toString("utf8");
+      this._dispatch(client, msg);
+    }
+    return consumed;
+  }
+  _sendRaw(client, data) {
+    try { client.socket.write(data); } catch {}
+  }
+  _sendTo(client, msg) {
+    const payload = Buffer.from(msg, "utf8");
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(2);
+      header[0] = 0x81;
+      header[1] = len;
+    } else if (len < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x81;
+      header[1] = 126;
+      header.writeUInt16BE(len, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x81;
+      header[1] = 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+    }
+    this._sendRaw(client, Buffer.concat([header, payload]));
+  }
+  _sendClose(client) {
+    this._sendRaw(client, Buffer.from([0x88, 0x00]));
+  }
+  _broadcast(msg) {
+    for (const client of this.clients) this._sendTo(client, msg);
+  }
+
+  // ── MCP JSON-RPC ──
+  async _dispatch(client, raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+
+    const { id, method, params } = msg;
+    const send = (result) => {
+      if (id !== undefined) this._sendTo(client, JSON.stringify({ jsonrpc: "2.0", id, ...result }));
+    };
+    const error = (code, message) => send({ error: { code, message } });
+
+    try {
+      switch (method) {
+        case "initialize":
+          send({
+            result: {
+              protocolVersion: "2024-11-05",
+              capabilities: { tools: {} },
+              serverInfo: { name: "Obsidian MCP", version: "1.0.0" }
+            }
+          });
+          break;
+        case "notifications/initialized":
+          break;
+        case "notifications/cancelled":
+          break;
+        case "tools/list":
+          send({
+            result: {
+              tools: [
+                {
+                  name: "getActiveNote",
+                  description: "Get the currently active note: file path, full content, and metadata",
+                  inputSchema: { type: "object", properties: {} }
+                },
+                {
+                  name: "getSelection",
+                  description: "Get the current text selection in the active editor: selected text, file path, and line range",
+                  inputSchema: { type: "object", properties: {} }
+                }
+              ]
+            }
+          });
+          break;
+        case "tools/call":
+          if (!params || !params.name) { error(-32602, "Missing tool name"); break; }
+          switch (params.name) {
+            case "getActiveNote":
+              send({ result: { content: [await this._handleGetActiveNote()] } });
+              break;
+            case "getSelection":
+              send({ result: { content: [await this._handleGetSelection()] } });
+              break;
+            default:
+              error(-32601, `Unknown tool: ${params.name}`);
+          }
+          break;
+        default:
+          if (method && method.startsWith("notifications/")) break;
+          error(-32601, `Method not found: ${method}`);
+      }
+    } catch (err) {
+      error(-32603, err.message);
+    }
+  }
+  async _handleGetActiveNote() {
+    const file = this.plugin.app.workspace.getActiveFile();
+    if (!file) return { type: "text", text: JSON.stringify({ error: "No active note" }) };
+    const content = await this.plugin.app.vault.read(file);
+    const vaultPath = this.plugin.getVaultPath();
+    return {
+      type: "text",
+      text: JSON.stringify({ path: vaultPath + "/" + file.path, content, name: file.name, extension: file.extension })
+    };
+  }
+  async _handleGetSelection() {
+    const editor = this.plugin.app.workspace.activeEditor?.editor;
+    if (!editor) return { type: "text", text: JSON.stringify({ error: "No active editor" }) };
+    const selection = editor.getSelection();
+    const from = editor.getCursor("from");
+    const to = editor.getCursor("to");
+    const file = this.plugin.app.workspace.getActiveFile();
+    const vaultPath = this.plugin.getVaultPath();
+    return {
+      type: "text",
+      text: JSON.stringify({
+        text: selection,
+        filePath: file ? vaultPath + "/" + file.path : null,
+        selection: {
+          start: { line: from.line, ch: from.ch },
+          end: { line: to.line, ch: to.ch },
+          isEmpty: !selection || selection.length === 0
+        }
+      })
+    };
+  }
+
+  // ── Selection Change Detection ──
+  _startPolling() {
+    this._pollTimer = setInterval(() => { this._checkSelection(); }, 300);
+  }
+  _checkSelection() {
+    const file = this.plugin.app.workspace.getActiveFile();
+    const editor = this.plugin.app.workspace.activeEditor?.editor;
+    if (!file || !editor) {
+      this._tryNotify(null, null);
+      return;
+    }
+    const selection = editor.getSelection();
+    const from = editor.getCursor("from");
+    const to = editor.getCursor("to");
+    const vaultPath = this.plugin.getVaultPath();
+    const key = `${vaultPath}/${file.path}::${from.line}:${from.ch}:${to.line}:${to.ch}:${selection}`;
+    if (key === this._lastKey) return;
+    this._lastKey = key;
+    this._tryNotify({ file, vaultPath, selection, from, to, isEmpty: !selection || selection.length === 0 });
+  }
+  _tryNotify(state) {
+    if (this.clients.size === 0) return;
+    let payload;
+    if (!state) {
+      payload = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "selection_changed",
+        params: { text: "", filePath: "", selection: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 }, isEmpty: true } }
+      });
+    } else {
+      const { file, vaultPath, selection, from, to, isEmpty: selEmpty } = state;
+      payload = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "selection_changed",
+        params: {
+          text: selection,
+          filePath: vaultPath + "/" + file.path,
+          selection: {
+            start: { line: from.line, character: from.ch },
+            end: { line: to.line, character: to.ch },
+            isEmpty: selEmpty
+          }
+        }
+      });
+    }
+    this._broadcast(payload);
+  }
+};
+
 var VaultTerminalPlugin = class extends import_obsidian.Plugin {
   constructor() {
     super(...arguments);
     this.lastRibbonClick = 0;
     this.pluginData = {};
+    this._mcpServer = null;
   }
   async onload() {
     this.registerView(VIEW_TYPE, (leaf) => new TerminalView(leaf, this));
@@ -8118,6 +8490,9 @@ var VaultTerminalPlugin = class extends import_obsidian.Plugin {
         }
       })
     );
+    this._mcpServer = new McpServer(this);
+    this._mcpServer.start();
+
     this.addSettingTab(new ClaudeSidebarSettingsTab(this.app, this));
   }
   async toggleFocus() {
@@ -8147,6 +8522,10 @@ var VaultTerminalPlugin = class extends import_obsidian.Plugin {
     }
   }
   onunload() {
+    if (this._mcpServer) {
+      this._mcpServer.stop();
+      this._mcpServer = null;
+    }
     // Kill all terminal processes before unloading to prevent orphans
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE);
     for (const leaf of leaves) {
